@@ -22,6 +22,10 @@ on:
         description: "Compute manifest + Merkle root only; skip on-chain relay, queries, and the manifest commit."
         type: boolean
         default: false
+      simulate_relay:
+        description: "Relay dry-run: query the chain and simulate post_cycle_root (reports the resource fee) without submitting it or committing the manifest."
+        type: boolean
+        default: false
       commit_manifest:
         description: "Commit the generated manifest to this repo as the audit trail."
         type: boolean
@@ -60,6 +64,7 @@ jobs:
           cycle_id: ${{ github.event_name == 'schedule' && vars.CYCLE_ID || inputs.cycle_id }}
           since: ${{ inputs.since }}
           dry_run: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
+          simulate_relay: ${{ github.event_name == 'schedule' && 'false' || inputs.simulate_relay }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           # Relay/oracle keypair — never log it, never commit it, never echo it.
