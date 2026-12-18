@@ -1,12 +1,16 @@
 import { describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import { Keypair } from '@stellar/stellar-sdk';
 import {
   buildManifest,
   computePayouts,
+  MANIFEST_FORMAT_VERSION,
   ManifestError,
   readLastManifestWindow,
+  validateManifest,
 } from '../src/manifest.js';
 import { buildMerkleRoot, verifyMerkleProof } from '../src/merkle.js';
 import { loadRegistry } from '../src/registry.js';
@@ -170,7 +174,7 @@ describe('readLastManifestWindow (cycle-window detection)', () => {
 });
 
 describe('buildManifest', () => {
-  it('produces the shared manifest contract shape', () => {
+  it('produces the shared manifest contract shape with format version 1', () => {
     const manifest = buildManifest({
       cycleId: 4,
       poolAmount: '5000000000',
@@ -183,6 +187,7 @@ describe('buildManifest', () => {
       generatedAt: '2026-09-08T00:00:00.000Z',
     });
     expect(manifest).toEqual({
+      version: MANIFEST_FORMAT_VERSION,
       cycleId: 4,
       generatedAt: '2026-09-08T00:00:00.000Z',
       poolAmount: '5000000000',
@@ -191,6 +196,7 @@ describe('buildManifest', () => {
       dustRemainder: '3',
       merkleRoot: '00'.repeat(32),
     });
+    expect(manifest.version).toBe(1);
     expect(typeof manifest.merkleRoot).toBe('string');
   });
 
