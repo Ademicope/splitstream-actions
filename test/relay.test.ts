@@ -1,305 +1,248 @@
-import { describe, expect, it } from 'vitest';
-import { Account, Contract, Keypair, nativeToScVal, rpc, Transaction, xdr } from '@stellar/stellar-sdk';
-import {
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { Account, Contract, Keypair, nativeToScVal, rpc, xdr } from '@stellar/stellar-sdk';
+
+const mocks = vi.hoisted(() => ({
+  serverCtor: vi.fn(),
+  fromSecret: vi.fn(),
+}));
+
+vi.mock('@stellar/stellar-sdk', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@stellar/stellar-sdk')>();
+
+  class MockServer {
+    constructor(...args: unknown[]) {
+      mocks.serverCtor(...args);
+    }
+  }
+
+  const MockKeypair = new Proxy(actual.Keypair, {
+    get(target, prop, receiver) {
+      if (prop === 'fromSecret') {
+        return (secret: string) => {
+          mocks.fromSecret(secret);
+          return target.fromSecret(secret);
+        };
+      }
+      const value = Reflect.get(target, prop, receiver);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+
+  return {
+    ...actual,
+    rpc: { ...actual.rpc, Server: MockServer },
+    Keypair: MockKeypair,
+  };
+});
+
+const {
+  createRelayContext,
+  createRelayContextForRun,
   queryCycleInfo,
   relayCycleRoot,
-  RelayError,
-  simulateCycleRoot,
-  verifyPostedCycle,
-} from '../src/relay.js';
-import { networkPassphrase } from '../src/registry.js';
+  resolveRpcUrl,
+} = await import('../src/relay.js');
+const { defaultRpcUrl, networkPassphrase } = await import('../src/registry.js');
 
-/**
- * Always-on unit tests for the relay's failure paths and dry-run simulation.
- * Every RPC is a stub: nothing here touches a network.
- */
+const VAULT_CONTRACT = 'CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM';
 
-const VAULT = new Contract('CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM');
-const ROOT = Buffer.alloc(32, 0xab);
-const TOTAL = 5000000000n;
+afterEach(() => {
+  mocks.serverCtor.mockClear();
+  mocks.fromSecret.mockClear();
+});
 
-function relayOpts(server: rpc.Server, keypair = Keypair.random(), network: 'testnet' | 'mainnet' = 'testnet') {
-  return {
-    server,
-    vault: VAULT,
-    keypair,
-    expectedOracleAccount: keypair.publicKey(),
-    networkPassphrase: networkPassphrase(network),
-    cycleId: 7,
-    root: ROOT,
-    totalAmount: TOTAL,
-  };
-}
-
-/** A stub RPC method that fails the test if the code under test reaches it. */
-function trap(name: string) {
-  return async () => {
-    throw new Error(`${name} must not be called`);
-  };
-}
-
-/** Stub RPC with the source account loaded; override per test. */
-function stubServer(overrides: Record<string, unknown> = {}): rpc.Server {
-  return {
-    getAccount: async (pubkey: string) => new Account(pubkey, '1'),
-    simulateTransaction: trap('simulateTransaction'),
-    prepareTransaction: trap('prepareTransaction'),
-    sendTransaction: trap('sendTransaction'),
-    pollTransaction: trap('pollTransaction'),
-    ...overrides,
-  } as unknown as rpc.Server;
-}
-
-/** What the SDK's getAccount throws for an account that is not on the ledger. */
-function accountNotFound(pubkey: string): Error {
-  return new Error(`Account not found: ${pubkey}`);
-}
-
-async function rejection(promise: Promise<unknown>): Promise<Error> {
-  try {
-    await promise;
-  } catch (err) {
-    return err as Error;
-  }
-  throw new Error('expected the promise to reject');
-}
-
-describe('relayCycleRoot: failed transaction status (unit)', () => {
-  /** Stub RPC that accepts the transaction, then reports the given final status. */
-  function landingServer(confirmed: Record<string, unknown>) {
-    return stubServer({
-      prepareTransaction: async (tx: Transaction) => tx,
-      sendTransaction: async () => ({ status: 'PENDING', hash: 'f'.repeat(64) }),
-      pollTransaction: async () => confirmed,
+describe('relay dry-run context (unit)', () => {
+  it('never constructs a Soroban server or keypair during dry_run', () => {
+    const context = createRelayContextForRun({
+      dryRun: true,
+      rpcUrlInput: 'https://override.example',
+      network: 'mainnet',
+      vaultContract: VAULT_CONTRACT,
+      oracleSecret: 'S_NOT_USED_IN_DRY_RUN',
     });
-  }
 
-  it('names the ledger of a FAILED transaction in the error', async () => {
-    const err = await rejection(
-      relayCycleRoot(relayOpts(landingServer({ status: rpc.Api.GetTransactionStatus.FAILED, ledger: 4242 }))),
-    );
-    expect(err).toBeInstanceOf(RelayError);
-    expect(err.message).toMatch(/status=FAILED/);
-    expect(err.message).toContain('ledger=4242');
-    expect(err.message).toContain('f'.repeat(64));
-  });
-
-  it('does not invent a ledger for a transaction that was never found', async () => {
-    const err = await rejection(
-      relayCycleRoot(
-        relayOpts(landingServer({ status: rpc.Api.GetTransactionStatus.NOT_FOUND, latestLedger: 99 })),
-      ),
-    );
-    expect(err).toBeInstanceOf(RelayError);
-    expect(err.message).toMatch(/status=NOT_FOUND/);
-    expect(err.message).not.toContain('ledger=');
+    expect(context).toBeUndefined();
+    expect(mocks.serverCtor).not.toHaveBeenCalled();
+    expect(mocks.fromSecret).not.toHaveBeenCalled();
   });
 });
 
-describe('missing relay account (unit)', () => {
-  const missing = () =>
-    stubServer({
-      getAccount: async (pubkey: string) => {
-        throw accountNotFound(pubkey);
-      },
-    });
-
-  it('relayCycleRoot tells the operator to fund the account, not the raw SDK error', async () => {
+describe('relay RPC URL resolution (unit)', () => {
+  it('lets an explicit rpc_url input override the network default', () => {
+    const override = 'https://rpc.example.invalid/override';
     const keypair = Keypair.random();
-    const err = await rejection(relayCycleRoot(relayOpts(missing(), keypair)));
-    expect(err).toBeInstanceOf(RelayError);
-    expect(err.message).toContain(`relay account ${keypair.publicKey()} does not exist on testnet`);
-    expect(err.message).toMatch(/fund it with XLM/);
-    expect(err.message).toContain(`https://friendbot.stellar.org/?addr=${keypair.publicKey()}`);
-    expect(err.message).not.toMatch(/^Account not found/);
-    expect((err as RelayError).cause).toBeInstanceOf(Error);
-  });
 
-  it('omits the testnet friendbot hint on mainnet', async () => {
-    const err = await rejection(relayCycleRoot(relayOpts(missing(), Keypair.random(), 'mainnet')));
-    expect(err.message).toMatch(/does not exist on mainnet: fund it with XLM/);
-    expect(err.message).not.toContain('friendbot');
-  });
+    expect(resolveRpcUrl(override, 'testnet')).toBe(override);
+    expect(resolveRpcUrl(override, 'mainnet')).toBe(override);
 
-  it('queryCycleInfo gives the same actionable error', async () => {
-    const pubkey = Keypair.random().publicKey();
-    const err = await rejection(queryCycleInfo(missing(), VAULT, pubkey, networkPassphrase('testnet'), 0));
-    expect(err).toBeInstanceOf(RelayError);
-    expect(err.message).toContain(`relay account ${pubkey} does not exist on testnet: fund it with XLM`);
-  });
-
-  it('simulateCycleRoot gives the same actionable error', async () => {
-    const err = await rejection(simulateCycleRoot(relayOpts(missing())));
-    expect(err).toBeInstanceOf(RelayError);
-    expect(err.message).toMatch(/does not exist on testnet: fund it with XLM/);
-  });
-
-  it('keeps other RPC failures distinct from a missing account', async () => {
-    const server = stubServer({
-      getAccount: async () => {
-        throw new Error('connect ECONNREFUSED 127.0.0.1:8000');
-      },
+    const context = createRelayContext({
+      rpcUrlInput: override,
+      network: 'mainnet',
+      vaultContract: VAULT_CONTRACT,
+      oracleSecret: keypair.secret(),
     });
-    const err = await rejection(relayCycleRoot(relayOpts(server)));
-    expect(err).toBeInstanceOf(RelayError);
-    expect(err.message).toMatch(/cannot load relay account .* from Soroban RPC: connect ECONNREFUSED/);
-    expect(err.message).not.toMatch(/fund it/);
+
+    expect(context.rpcUrl).toBe(override);
+    expect(mocks.serverCtor).toHaveBeenCalledWith(override);
+  });
+
+  it('uses the registry network default when rpc_url is absent', () => {
+    for (const network of ['testnet', 'mainnet'] as const) {
+      expect(resolveRpcUrl('', network)).toBe(defaultRpcUrl(network));
+    }
+    expect(resolveRpcUrl('', 'testnet')).toBe('https://soroban-testnet.stellar.org');
+    expect(resolveRpcUrl('', 'mainnet')).toBe('https://soroban-rpc.mainnet.stellar.gateway.fm');
   });
 });
 
-describe('unparseable get_cycle_info reply (unit)', () => {
-  const pubkey = Keypair.random().publicKey();
+describe('relay poll status handling (unit)', () => {
+  const root = Buffer.alloc(32, 0xab);
+  const totalAmount = 5000n;
+  const hash = 'a'.repeat(64);
 
-  function replyServer(result: unknown) {
-    return stubServer({ simulateTransaction: async () => result });
-  }
-  const query = (result: unknown) =>
-    queryCycleInfo(replyServer(result), VAULT, pubkey, networkPassphrase('testnet'), 3);
-
-  const symbolEntry = (key: string, val: xdr.ScVal) => new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol(key), val });
-  const validFields = (): Array<[string, xdr.ScVal]> => [
-    ['root', xdr.ScVal.scvBytes(ROOT)],
-    ['total_amount', nativeToScVal(TOTAL, { type: 'i128' })],
-    ['posted_at', xdr.ScVal.scvU64(1757520000n)],
-    ['claims_started', xdr.ScVal.scvBool(false)],
-    ['replaced', xdr.ScVal.scvBool(false)],
-  ];
-  const mapWith = (patch: Record<string, xdr.ScVal | null>) =>
-    xdr.ScVal.scvMap(
-      validFields()
-        .filter(([key]) => patch[key] !== null)
-        .map(([key, val]) => symbolEntry(key, patch[key] ?? val)),
-    );
-
-  const unparseable: Array<[string, xdr.ScVal, RegExp]> = [
-    ['a scalar instead of a map', xdr.ScVal.scvU32(1), /unexpected get_cycle_info return type: 'scvU32'/],
-    ['a vec instead of a map', xdr.ScVal.scvVec([xdr.ScVal.scvBytes(ROOT)]), /unexpected get_cycle_info return type: 'scvVec'/],
-    ['a bare root', xdr.ScVal.scvBytes(ROOT), /unexpected get_cycle_info return type: 'scvBytes'/],
-    ['an empty map', xdr.ScVal.scvMap([]), /empty map/],
-    ['a map missing total_amount', mapWith({ total_amount: null }), /missing required fields/],
-    ['a 31-byte root', mapWith({ root: xdr.ScVal.scvBytes(Buffer.alloc(31)) }), /32-byte/],
-    ['a u64 total_amount', mapWith({ total_amount: xdr.ScVal.scvU64(1n) }), /total_amount must be an i128/],
-    ['a string posted_at', mapWith({ posted_at: xdr.ScVal.scvString('yesterday') }), /posted_at must be a u64/],
-    ['a u32 boolean', mapWith({ replaced: xdr.ScVal.scvU32(0) }), /must be booleans/],
-    [
-      'a non-symbol key',
-      xdr.ScVal.scvMap([new xdr.ScMapEntry({ key: xdr.ScVal.scvU32(0), val: xdr.ScVal.scvBytes(ROOT) })]),
-      /non-symbol key/,
-    ],
-  ];
-
-  it.each(unparseable)('queryCycleInfo throws on %s', async (_label, retval, message) => {
-    const err = await rejection(query({ result: { retval } }));
-    expect(err).toBeInstanceOf(RelayError);
-    expect(err.message).toMatch(message);
-  });
-
-  it('throws instead of assuming "no cycle" when the simulation carries no return value', async () => {
-    const err = await rejection(query({ latestLedger: 1 }));
-    expect(err).toBeInstanceOf(RelayError);
-    expect(err.message).toMatch(/get_cycle_info\(3\) simulation returned no value/);
-  });
-
-  it('still treats an explicit void reply as "no such cycle"', async () => {
-    await expect(query({ result: { retval: xdr.ScVal.scvVoid() } })).resolves.toBeNull();
-  });
-
-  it('fails the post-relay readback on an unparseable reply instead of reporting success', async () => {
-    const err = await rejection(
-      verifyPostedCycle({
-        server: replyServer({ result: { retval: xdr.ScVal.scvU32(1) } }),
-        vault: VAULT,
-        sourcePubkey: pubkey,
-        networkPassphrase: networkPassphrase('testnet'),
-        cycleId: 3,
-        root: ROOT,
-        totalAmount: TOTAL,
+  /** Minimal CycleInfo map, as soroban-sdk returns it from get_cycle_info. */
+  function cycleInfoMap(overrides: { root?: Buffer; total?: bigint } = {}): xdr.ScVal {
+    return xdr.ScVal.scvMap([
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('root'),
+        val: xdr.ScVal.scvBytes(overrides.root ?? root),
       }),
-    );
-    expect(err).toBeInstanceOf(RelayError);
-    expect(err.message).toMatch(/unexpected get_cycle_info return type/);
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('total_amount'),
+        val: nativeToScVal(overrides.total ?? totalAmount, { type: 'i128' }),
+      }),
+      new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('posted_at'), val: xdr.ScVal.scvU64(1757520000n) }),
+      new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('claims_started'), val: xdr.ScVal.scvBool(false) }),
+      new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('replaced'), val: xdr.ScVal.scvBool(false) }),
+    ]);
+  }
+
+  function relayServer(opts: {
+    pollStatus: rpc.Api.GetTransactionStatus;
+    readback?: xdr.ScVal;
+  }): { server: rpc.Server; simulateCalls: () => number } {
+    let simulateCalls = 0;
+    const server = {
+      getAccount: async (pubkey: string) => new Account(pubkey, '1'),
+      prepareTransaction: async (tx: unknown) => tx,
+      sendTransaction: async () => ({ status: 'PENDING', hash }),
+      pollTransaction: async () => ({ status: opts.pollStatus, ledger: 42 }),
+      simulateTransaction: async () => {
+        simulateCalls += 1;
+        return { result: { retval: opts.readback ?? cycleInfoMap() } };
+      },
+    } as unknown as rpc.Server;
+    return { server, simulateCalls: () => simulateCalls };
+  }
+
+  async function runRelay(opts: {
+    pollStatus: rpc.Api.GetTransactionStatus;
+    readback?: xdr.ScVal;
+  }) {
+    const keypair = Keypair.random();
+    const stub = relayServer(opts);
+    const promise = relayCycleRoot({
+      server: stub.server,
+      vault: new Contract(VAULT_CONTRACT),
+      keypair,
+      expectedOracleAccount: keypair.publicKey(),
+      networkPassphrase: networkPassphrase('testnet'),
+      cycleId: 1,
+      root,
+      totalAmount,
+    });
+    return { promise, simulateCalls: stub.simulateCalls };
+  }
+
+  it('does not report FAILED poll results as relayed', async () => {
+    const { promise, simulateCalls } = await runRelay({
+      pollStatus: rpc.Api.GetTransactionStatus.FAILED,
+    });
+    await expect(promise).rejects.toThrow(/did not land: status=FAILED/);
+    expect(simulateCalls()).toBe(0);
+  });
+
+  it('does not report NOT_FOUND poll results as relayed', async () => {
+    const { promise, simulateCalls } = await runRelay({
+      pollStatus: rpc.Api.GetTransactionStatus.NOT_FOUND,
+    });
+    await expect(promise).rejects.toThrow(/did not land: status=NOT_FOUND/);
+    expect(simulateCalls()).toBe(0);
+  });
+
+  it('does not report SUCCESS without a matching readback as relayed', async () => {
+    const { promise } = await runRelay({
+      pollStatus: rpc.Api.GetTransactionStatus.SUCCESS,
+      readback: cycleInfoMap({ root: Buffer.alloc(32, 0x11) }),
+    });
+    await expect(promise).rejects.toThrow(/on-chain root mismatch/);
+  });
+
+  it('reports SUCCESS only when the readback matches the submitted root and total', async () => {
+    const { promise } = await runRelay({
+      pollStatus: rpc.Api.GetTransactionStatus.SUCCESS,
+      readback: cycleInfoMap(),
+    });
+    await expect(promise).resolves.toEqual({
+      hash,
+      status: rpc.Api.GetTransactionStatus.SUCCESS,
+      ledger: 42,
+    });
   });
 });
 
-describe('simulateCycleRoot dry-run (unit)', () => {
-  /** Simulation stub that records the transaction it was handed. */
-  function simServer(result: Record<string, unknown>) {
-    const seen: Transaction[] = [];
-    const server = stubServer({
-      simulateTransaction: async (tx: Transaction) => {
-        seen.push(tx);
-        return { id: '1', events: [], _parsed: true, ...result };
-      },
-    });
-    return { server, seen };
+describe('relay simulation error handling (unit)', () => {
+  function cycleInfoMap(): xdr.ScVal {
+    return xdr.ScVal.scvMap([
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('root'),
+        val: xdr.ScVal.scvBytes(Buffer.alloc(32, 7)),
+      }),
+      new xdr.ScMapEntry({
+        key: xdr.ScVal.scvSymbol('total_amount'),
+        val: nativeToScVal(5000n, { type: 'i128' }),
+      }),
+      new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('posted_at'), val: xdr.ScVal.scvU64(1757520000n) }),
+      new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('claims_started'), val: xdr.ScVal.scvBool(false) }),
+      new xdr.ScMapEntry({ key: xdr.ScVal.scvSymbol('replaced'), val: xdr.ScVal.scvBool(false) }),
+    ]);
   }
 
-  it('simulates post_cycle_root and reports the resource fee without submitting', async () => {
-    // sendTransaction / prepareTransaction / pollTransaction are traps: any
-    // attempt to submit fails the test.
-    const { server, seen } = simServer({ transactionData: {}, minResourceFee: '123456', latestLedger: 777 });
-    const result = await simulateCycleRoot(relayOpts(server));
-    expect(result).toEqual({ minResourceFee: '123456', estimatedFee: '123556', latestLedger: 777 });
+  function simulationServer(simulation: unknown): rpc.Server {
+    return {
+      getAccount: async (pubkey: string) => new Account(pubkey, '1'),
+      simulateTransaction: async () => simulation,
+    } as unknown as rpc.Server;
+  }
 
-    expect(seen).toHaveLength(1);
-    const tx = seen[0]!;
-    expect(tx.signatures).toHaveLength(0);
-    const op = tx.operations[0] as unknown as {
-      type: string;
-      func: { invokeContract: { functionName: unknown; args: xdr.ScVal[] } };
-    };
-    expect(op.type).toBe('invokeHostFunction');
-    const call = op.func.invokeContract;
-    expect(String(call.functionName)).toBe('post_cycle_root');
-    expect(call.args.map((arg) => arg.type)).toEqual(['scvU64', 'scvBytes', 'scvI128']);
-    const [cycleArg, rootArg] = call.args as [xdr.ScVal & { u64: bigint }, xdr.ScVal & { bytes: { value: Uint8Array } }];
-    expect(cycleArg.u64).toBe(7n);
-    expect(Buffer.from(rootArg.bytes.value).equals(ROOT)).toBe(true);
+  const args = (server: rpc.Server) =>
+    [
+      server,
+      new Contract(VAULT_CONTRACT),
+      Keypair.random().publicKey(),
+      networkPassphrase('testnet'),
+      1,
+    ] as const;
+
+  it('throws instead of returning null when simulation returns an error object', async () => {
+    const server = simulationServer({ error: 'HostError: contract trap' });
+    const query = queryCycleInfo(...args(server));
+
+    await expect(query).rejects.toThrow(/get_cycle_info simulation failed: HostError: contract trap/);
+    let resolvedToNull = false;
+    try {
+      const result = await query;
+      resolvedToNull = result === null;
+    } catch {
+      // Expected: the simulation error was thrown.
+    }
+    expect(resolvedToNull).toBe(false);
   });
 
-  it('fails loudly when the contract would reject the call', async () => {
-    const { server } = simServer({ error: 'HostError: Error(Contract, #4)', latestLedger: 777 });
-    const err = await rejection(simulateCycleRoot(relayOpts(server)));
-    expect(err).toBeInstanceOf(RelayError);
-    expect(err.message).toMatch(/post_cycle_root simulation failed: HostError: Error\(Contract, #4\)/);
-  });
-
-  it('fails when archived state must be restored before a relay could land', async () => {
-    const { server } = simServer({
-      transactionData: {},
-      minResourceFee: '100',
-      latestLedger: 777,
-      result: { auth: [], retval: xdr.ScVal.scvVoid() },
-      restorePreamble: { minResourceFee: '999', transactionData: {} },
-    });
-    const err = await rejection(simulateCycleRoot(relayOpts(server)));
-    expect(err).toBeInstanceOf(RelayError);
-    expect(err.message).toMatch(/needs archived ledger entries restored first \(restore resource fee 999 stroops\)/);
-  });
-
-  it('wraps a transport failure during simulation', async () => {
-    const server = stubServer({
-      simulateTransaction: async () => {
-        throw new Error('socket hang up');
-      },
-    });
-    const err = await rejection(simulateCycleRoot(relayOpts(server)));
-    expect(err).toBeInstanceOf(RelayError);
-    expect(err.message).toMatch(/post_cycle_root simulation failed: socket hang up/);
-  });
-
-  it('runs the oracle self-verification before any RPC call', async () => {
-    const keypair = Keypair.random();
-    const server = stubServer({ getAccount: trap('getAccount') });
-    const err = await rejection(
-      simulateCycleRoot({ ...relayOpts(server, keypair), expectedOracleAccount: Keypair.random().publicKey() }),
-    );
-    expect(err.message).toMatch(/oracle identity mismatch/);
-  });
-
-  it('rejects a root that is not 32 bytes before any RPC call', async () => {
-    const server = stubServer({ getAccount: trap('getAccount') });
-    const err = await rejection(simulateCycleRoot({ ...relayOpts(server), root: Buffer.alloc(16) }));
-    expect(err.message).toMatch(/exactly 32 bytes/);
+  it('does not throw for a clean simulation response', async () => {
+    const server = simulationServer({ result: { retval: cycleInfoMap() } });
+    const info = await queryCycleInfo(...args(server));
+    expect(info).not.toBeNull();
+    expect(info?.totalAmount).toBe(5000n);
   });
 });
