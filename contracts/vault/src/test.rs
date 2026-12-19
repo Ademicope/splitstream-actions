@@ -236,6 +236,26 @@ fn initialize_sets_configuration_and_rejects_a_second_call() {
     );
 }
 
+#[test]
+fn initialize_rejects_an_address_that_is_not_a_token_contract() {
+    let env = Env::default();
+    env.mock_all_auths();
+    let admin = Address::generate(&env);
+    let oracle = Address::generate(&env);
+    let not_a_contract = Address::generate(&env);
+    let contract_id = env.register(SplitStreamVault, ());
+    let client = SplitStreamVaultClient::new(&env, &contract_id);
+
+    assert_eq!(
+        client.try_initialize(&admin, &oracle, &not_a_contract),
+        Err(Ok(SplitStreamError::InvalidTokenAddress))
+    );
+    let token = env
+        .register_stellar_asset_contract_v2(admin.clone())
+        .address();
+    client.initialize(&admin, &oracle, &token);
+}
+
 // ── Cycle posting ──────────────────────────────────────────────────────────
 
 #[test]
@@ -285,6 +305,8 @@ fn post_cycle_root_rejects_a_zero_total() {
         t.client().try_post_cycle_root(&1, &root, &0),
         Err(Ok(SplitStreamError::InvalidAmount))
     );
+    assert_eq!(t.client().get_cycle_info(&1), None);
+    assert_eq!(t.client().get_latest_cycle(), None);
 }
 
 // ── Challenge window ───────────────────────────────────────────────────────
@@ -354,6 +376,22 @@ fn challenge_window_locks_once_claims_start() {
 }
 
 // ── Claims ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn claim_before_any_root_is_posted_fails() {
+    let t = setup();
+    let contributor = addr(&t.env, GOLDEN3[0].0);
+    let proof = Vec::new(&t.env);
+
+    assert_eq!(
+        t.client()
+            .try_credit_claim(&contributor, &1, &GOLDEN3[0].1, &proof),
+        Err(Ok(SplitStreamError::CycleNotFound))
+    );
+    assert!(!t.client().has_claimed(&1, &contributor));
+    assert_eq!(t.client().get_balance(&contributor), 0);
+    assert_eq!(t.client().get_latest_cycle(), None);
+}
 
 #[test]
 fn claim_is_rejected_before_the_challenge_window_elapses() {
