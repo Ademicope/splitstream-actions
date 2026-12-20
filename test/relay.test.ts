@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { Account, Contract, Keypair, nativeToScVal, rpc, xdr } from '@stellar/stellar-sdk';
+import { Account, Contract, Keypair, Networks, nativeToScVal, rpc, xdr } from '@stellar/stellar-sdk';
 
 const mocks = vi.hoisted(() => ({
   serverCtor: vi.fn(),
@@ -39,6 +39,7 @@ const {
   createRelayContext,
   createRelayContextForRun,
   queryCycleInfo,
+  RelayError,
   relayCycleRoot,
   resolveRpcUrl,
 } = await import('../src/relay.js');
@@ -64,6 +65,19 @@ describe('relay dry-run context (unit)', () => {
     expect(context).toBeUndefined();
     expect(mocks.serverCtor).not.toHaveBeenCalled();
     expect(mocks.fromSecret).not.toHaveBeenCalled();
+  });
+});
+
+describe('relay network passphrase mapping (unit)', () => {
+  it('uses the testnet passphrase for a testnet registry', () => {
+    expect(networkPassphrase('testnet')).toBe(Networks.TESTNET);
+    expect(networkPassphrase('testnet')).toBe('Test SDF Network ; September 2015');
+  });
+
+  it('pins the passphrase mapping for both networks', () => {
+    expect(networkPassphrase('testnet')).toBe(Networks.TESTNET);
+    expect(networkPassphrase('mainnet')).toBe(Networks.PUBLIC);
+    expect(networkPassphrase('mainnet')).toBe('Public Global Stellar Network ; September 2015');
   });
 });
 
@@ -244,5 +258,34 @@ describe('relay simulation error handling (unit)', () => {
     const info = await queryCycleInfo(...args(server));
     expect(info).not.toBeNull();
     expect(info?.totalAmount).toBe(5000n);
+  });
+});
+
+describe('relay account lookup error handling (unit)', () => {
+  it('throws a clear RelayError when getAccount fails on queryCycleInfo', async () => {
+    const rpcFailure = new Error('account not found');
+    const simulateTransaction = vi.fn();
+    const sourcePubkey = Keypair.random().publicKey();
+    const server = {
+      getAccount: vi.fn(async () => {
+        throw rpcFailure;
+      }),
+      simulateTransaction,
+    } as unknown as rpc.Server;
+
+    const query = queryCycleInfo(
+      server,
+      new Contract(VAULT_CONTRACT),
+      sourcePubkey,
+      networkPassphrase('testnet'),
+      1,
+    );
+
+    await expect(query).rejects.toThrow(RelayError);
+    await expect(query).rejects.toThrow(
+      `cannot load relay account ${sourcePubkey} from Soroban RPC: account not found`,
+    );
+    await expect(query).rejects.toMatchObject({ name: 'RelayError', cause: rpcFailure });
+    expect(simulateTransaction).not.toHaveBeenCalled();
   });
 });
