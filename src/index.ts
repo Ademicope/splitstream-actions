@@ -1,6 +1,5 @@
 import * as core from '@actions/core';
 import { getOctokit } from '@actions/github';
-import { join } from 'node:path';
 import process from 'node:process';
 import { Keypair } from '@stellar/stellar-sdk';
 import { describeError, loadRegistry, networkPassphrase } from './registry.js';
@@ -12,10 +11,16 @@ import {
   buildManifestSummaryMarkdown,
   computePayouts,
   readLastManifestWindow,
-  writeManifestAtomically,
+  writeManifestFile,
 } from './manifest.js';
 import { buildMerkleRoot } from './merkle.js';
-import { createRelayContextForRun, queryCycleInfo, relayCycleRoot, simulateCycleRoot } from './relay.js';
+import {
+  DEFAULT_MAX_FEE,
+  createRelayContextForRun,
+  queryCycleInfo,
+  relayCycleRoot,
+  simulateCycleRoot,
+} from './relay.js';
 import { formatFinding, isBlocking, renderFindingsSummaryMarkdown, scanDirectory } from './scanner.js';
 
 /**
@@ -30,7 +35,8 @@ import { formatFinding, isBlocking, renderFindingsSummaryMarkdown, scanDirectory
  *      closing keyword qualifies.
  *   4. Compute payouts (floor formula over issue counts), dust remainder,
  *      Merkle root.
- *   5. Write the manifest to manifests/cycle-<id>.json as the audit trail.
+ *   5. Write the manifest to manifests/cycle-<id>.json as the audit trail —
+ *      refusing to rewrite an existing manifest with different content.
  *   6. Unless dry-run: relay post_cycle_root via Soroban RPC and confirm it
  *      landed; print the tx to the job summary. With simulate_relay, steps 2-5
  *      run against the chain exactly as in a real run, but post_cycle_root is
@@ -83,6 +89,10 @@ async function main(): Promise<void> {
   const cycleIdInput = core.getInput('cycle_id');
   const sinceInput = core.getInput('since');
   const malwareScan = core.getInput('malware_scan').trim() !== 'false';
+  const maxFee = parseStroops(
+    core.getInput('max_fee').trim() || DEFAULT_MAX_FEE.toString(),
+    'max_fee',
+  );
   const excludeAuthorsInput = core.getInput('exclude_authors');
   const excludedAuthors = excludeAuthorsInput
     .split(',')
@@ -224,11 +234,27 @@ async function main(): Promise<void> {
 
   // --- ingestion + issue counts ---
   const octokit = getOctokit(githubToken);
-  const { contributions, mergedPrCount, warnings } = await ingestCycle(octokit, registry.repos, sinceIso);
+  const { contributions, mergedPrCount, revertedPrs, warnings } = await ingestCycle(
+    octokit,
+    registry.repos,
+    sinceIso,
+  );
   for (const warning of warnings) core.warning(warning);
   core.info(
     `ingested ${mergedPrCount} merged PR(s) in window; ${contributions.length} (PR, issue) contribution(s) with closing references`,
   );
+  if (revertedPrs.length > 0) {
+    // Counts are never reduced by a revert — the policy is documented in
+    // docs/how-it-works.md and src/counts.ts. Surface every revert loudly so
+    // the decision to leave the count in place is visible in the run log.
+    core.warning(
+      `revert PR(s) merged in this window — per policy a revert never un-counts the issues it undoes; ` +
+        `counts below are unchanged (see docs/how-it-works.md):`,
+    );
+    for (const pr of revertedPrs) {
+      core.warning(`  - ${pr.owner}/${pr.repo}#${pr.number} by ${pr.author} ("${pr.title}")`);
+    }
+  }
 
   const { countsByGithub, unregistered, excluded } = countIssuesByContributor(
     contributions,
@@ -279,9 +305,12 @@ async function main(): Promise<void> {
   // A simulated relay posts nothing on-chain, so its manifest must never be
   // mistaken for the audit trail: it gets the same never-counted .dry-run name.
   const postsRoot = !dryRun && !simulateRelay;
-  const manifestPath = join(manifestDir, postsRoot ? `cycle-${cycleId}.json` : `cycle-${cycleId}.dry-run.json`);
-  writeManifestAtomically(manifestPath, manifest);
-  core.info(`wrote distribution manifest to ${manifestPath}`);
+  const { path: manifestPath, wrote } = writeManifestFile({ manifestDir, manifest, dryRun: !postsRoot });
+  core.info(
+    wrote
+      ? `wrote distribution manifest to ${manifestPath}`
+      : `manifest ${manifestPath} already matches the computed distribution; audit trail left untouched`,
+  );
   core.info(
     `pool=${manifest.poolAmount} stroops, totalIssuesClosed=${manifest.totalIssuesClosed}, ` +
       `dustRemainder=${manifest.dustRemainder} stroops (left in vault), merkleRoot=${merkleRootHex}`,
@@ -350,6 +379,7 @@ async function main(): Promise<void> {
     root: merkle.root,
     totalAmount,
     feeBumpKeypair,
+    maxFee,
   });
   core.info(
     `relayed merkle root on-chain: tx=${relayResult.hash} status=${relayResult.status} ledger=${relayResult.ledger}`,
@@ -376,7 +406,25 @@ async function main(): Promise<void> {
       .addRaw('Add them to the registry before the next cycle to be paid.');
   }
 
+  const uniqueWarnings = deduplicateWarnings(warnings);
+  if (uniqueWarnings.length > 0) {
+    summary.addHeading('Ingestion warnings').addList(uniqueWarnings);
+  }
+
   await summary.write();
+}
+
+/** Deduplicates ingestion warning strings while preserving first-seen order. */
+export function deduplicateWarnings(warnings: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const unique: string[] = [];
+  for (const warning of warnings) {
+    if (!seen.has(warning)) {
+      seen.add(warning);
+      unique.push(warning);
+    }
+  }
+  return unique;
 }
 
 async function run(): Promise<void> {
