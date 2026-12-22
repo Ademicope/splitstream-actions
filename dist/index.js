@@ -86611,6 +86611,11 @@ function includes(array, value) {
 /************************************************************************/
 var __webpack_exports__ = {};
 
+// EXPORTS
+__nccwpck_require__.d(__webpack_exports__, {
+  G: () => (/* binding */ deduplicateWarnings)
+});
+
 ;// CONCATENATED MODULE: external "os"
 const external_os_namespaceObject = __WEBPACK_EXTERNAL_createRequire(import.meta.url)("os");
 ;// CONCATENATED MODULE: ./node_modules/@actions/core/lib/utils.js
@@ -103791,25 +103796,205 @@ class IngestError extends Error {
  * resolve/resolves/resolved, followed by #<issue-number>. Issue references are
  * only ever matched inside the PR's own repo — cross-repo refs like
  * `owner/repo#123` are not (GitHub only auto-closes same-repo issues).
+ *
+ * The regex is deliberately permissive about what sits between the keyword and
+ * the `#`: GitHub accepts any whitespace (including newlines) and colons, and
+ * the keyword may be surrounded by punctuation or formatting. It also accepts
+ * markdown link forms such as `fixes [#linked issue](https://.../123)`.
  */
-const CLOSING_KEYWORD_RE = /\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\s+#(\d+)\b/gi;
+const CLOSING_KEYWORD_RE = /\b(?:close[sd]?|fix(?:es|ed)?|resolve[sd]?)\b[\s:,.:;-]*(?:#|\/(?:issues|pulls)\/)(\d+)\b/gi;
+/** Character used for removed content so matches cannot cross an ignored region. */
+const IGNORED_MARKER = '\u0000';
+/** Replaces each character with `filler` while preserving line breaks. */
+function replacePreservingNewlines(value, filler) {
+    return value.replace(/[^\r\n]/g, filler);
+}
+/** Returns true when a line contains only spaces, tabs, or a trailing carriage return. */
+function isBlankLine(line) {
+    return /^[ \t\r]*$/.test(line);
+}
+/**
+ * Returns true when an unquoted line starts a block that ends a blockquote
+ * paragraph, so it must not be treated as a lazy continuation line.
+ */
+function startsQuoteEndingBlock(line) {
+    const content = line.endsWith('\r') ? line.slice(0, -1) : line;
+    return (/^ {0,3}(?:#{1,6}(?:[ \t]|$)|<!--|(?:[-+*]|\d{1,9}[.)])[ \t]+)/.test(content) ||
+        /^ {0,3}(?:(?:\*[ \t]*){3,}|(?:-[ \t]*){3,}|(?:_[ \t]*){3,})$/.test(content));
+}
+/** Returns true when the line after `newlineIndex` is blank. */
+function blankLineFollows(body, newlineIndex) {
+    let j = newlineIndex + 1;
+    while (j < body.length) {
+        const c = body.charAt(j);
+        if (c === '\r' || c === ' ' || c === '\t') {
+            j += 1;
+            continue;
+        }
+        return c === '\n';
+    }
+    return true;
+}
+/**
+ * Removes quoted examples, fenced code blocks, inline code spans, and HTML
+ * comments before closing keywords are matched. Code, quotes, and attached
+ * comments become a non-whitespace marker (line breaks stay) so matches cannot
+ * cross them. Comments next to existing whitespace keep that whitespace.
+ */
+function stripIgnoredMarkdown(body) {
+    let result = '';
+    let i = 0;
+    let fence = null;
+    let inBlockquote = false;
+    while (i < body.length) {
+        const lineStart = i === 0 || body.charAt(i - 1) === '\n';
+        if (fence !== null) {
+            let lineEnd = body.indexOf('\n', i);
+            if (lineEnd === -1)
+                lineEnd = body.length;
+            const line = body.slice(i, lineEnd);
+            result += replacePreservingNewlines(line, IGNORED_MARKER);
+            const matchLine = line.endsWith('\r') ? line.slice(0, -1) : line;
+            const closing = /^ {0,3}(`{3,}|~{3,})[ \t]*$/.exec(matchLine);
+            if (closing !== null) {
+                const run = closing[1] ?? '';
+                if (run.charAt(0) === fence.char && run.length >= fence.length)
+                    fence = null;
+            }
+            if (lineEnd < body.length) {
+                result += '\n';
+                i = lineEnd + 1;
+            }
+            else {
+                i = lineEnd;
+            }
+            continue;
+        }
+        if (lineStart) {
+            let lineEnd = body.indexOf('\n', i);
+            if (lineEnd === -1)
+                lineEnd = body.length;
+            const line = body.slice(i, lineEnd);
+            const content = line.endsWith('\r') ? line.slice(0, -1) : line;
+            if (isBlankLine(line)) {
+                inBlockquote = false;
+                result += line;
+                result += lineEnd < body.length ? '\n' : '';
+                i = lineEnd < body.length ? lineEnd + 1 : lineEnd;
+                continue;
+            }
+            if (/^ {0,3}>/.test(content)) {
+                inBlockquote = !/^ {0,3}>[ \t]*$/.test(content);
+                result += replacePreservingNewlines(line, IGNORED_MARKER);
+                result += lineEnd < body.length ? '\n' : '';
+                i = lineEnd < body.length ? lineEnd + 1 : lineEnd;
+                continue;
+            }
+            const opening = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(content);
+            if (opening !== null) {
+                const run = opening[1] ?? '';
+                const info = opening[2] ?? '';
+                if (run.charAt(0) !== '`' || !info.includes('`')) {
+                    inBlockquote = false;
+                    result += replacePreservingNewlines(line, IGNORED_MARKER);
+                    result += lineEnd < body.length ? '\n' : '';
+                    i = lineEnd < body.length ? lineEnd + 1 : lineEnd;
+                    fence = { char: run.charAt(0), length: run.length };
+                    continue;
+                }
+            }
+            if (inBlockquote) {
+                if (!startsQuoteEndingBlock(content)) {
+                    result += replacePreservingNewlines(line, IGNORED_MARKER);
+                    result += lineEnd < body.length ? '\n' : '';
+                    i = lineEnd < body.length ? lineEnd + 1 : lineEnd;
+                    continue;
+                }
+                inBlockquote = false;
+            }
+        }
+        if (body.startsWith('<!--', i)) {
+            const closingIndex = body.indexOf('-->', i + 4);
+            const end = closingIndex === -1 ? body.length : closingIndex + 3;
+            const before = i > 0 ? body.charAt(i - 1) : '';
+            const after = end < body.length ? body.charAt(end) : '';
+            const keepWhitespace = before === '' || after === '' || /\s/.test(before) || /\s/.test(after);
+            result += replacePreservingNewlines(body.slice(i, end), keepWhitespace ? ' ' : IGNORED_MARKER);
+            i = end;
+            continue;
+        }
+        if (body.charAt(i) === '`') {
+            let runLength = 1;
+            while (body.charAt(i + runLength) === '`')
+                runLength += 1;
+            let search = i + runLength;
+            let closingIndex = -1;
+            while (search < body.length) {
+                if (body.charAt(search) === '\n' && blankLineFollows(body, search))
+                    break;
+                if (body.charAt(search) !== '`') {
+                    search += 1;
+                    continue;
+                }
+                let closingLength = 1;
+                while (body.charAt(search + closingLength) === '`')
+                    closingLength += 1;
+                if (closingLength === runLength) {
+                    closingIndex = search;
+                    break;
+                }
+                search += closingLength;
+            }
+            if (closingIndex === -1) {
+                result += body.slice(i, i + runLength);
+                i += runLength;
+            }
+            else {
+                result += replacePreservingNewlines(body.slice(i, closingIndex + runLength), IGNORED_MARKER);
+                i = closingIndex + runLength;
+            }
+            continue;
+        }
+        result += body.charAt(i);
+        i += 1;
+    }
+    return result;
+}
+/**
+ * Extracts closing references from prose, ignoring quoted examples, fenced code
+ * blocks, inline code spans, and HTML comments.
+ */
 function extractClosingIssueRefs(body) {
     if (body === null || body === '')
         return [];
+    const cleaned = stripIgnoredMarkdown(body);
     const refs = new Set();
     CLOSING_KEYWORD_RE.lastIndex = 0;
     let match;
-    while ((match = CLOSING_KEYWORD_RE.exec(body)) !== null) {
+    while ((match = CLOSING_KEYWORD_RE.exec(cleaned)) !== null) {
         refs.add(Number(match[1]));
     }
     return [...refs];
+}
+/**
+ * Best-effort detection of a revert PR: GitHub's Revert button produces the
+ * title `Revert "<original title>"` with the body `This reverts commit <sha>`,
+ * and `git revert` produces the same body line. A PR that matches is reported
+ * (never netted — see the revert policy in `src/counts.ts`).
+ */
+const REVERT_TITLE_RE = /^revert\s+"/i;
+const REVERT_BODY_RE = /\bthis reverts commit\b/i;
+function isRevertPullRequest(pr) {
+    if (REVERT_TITLE_RE.test(pr.title.trim()))
+        return true;
+    return pr.body !== null && REVERT_BODY_RE.test(pr.body);
 }
 async function findMergedPullRequests(octokit, repos, sinceIso) {
     const prs = [];
     const warnings = [];
     // The window is half-open — [since, now) — and the boundary is decided on
     // parsed epochs, never on the raw strings. `since` is operator-supplied and is
-    // only validated through Date.parse, which accepts shapes (a "+02:00" offset,
+    // only validated through Date.parse, which accepts shapes (a +02:00 offset,
     // a date-only value) that do not sort lexicographically alongside GitHub's
     // canonical `YYYY-MM-DDTHH:MM:SSZ` merged_at values. Comparing them as strings
     // silently drops in-window PRs, which understates totalIssuesClosed and so
@@ -103818,7 +104003,28 @@ async function findMergedPullRequests(octokit, repos, sinceIso) {
     if (Number.isNaN(sinceMs)) {
         throw new IngestError(`cycle window boundary is not a valid ISO 8601 timestamp: '${sinceIso}'`);
     }
-    for (const { owner, name: repo } of repos) {
+    for (const { owner: rawOwner, name: rawRepo } of repos) {
+        let owner = rawOwner;
+        let repo = rawRepo;
+        if (typeof octokit.rest.repos?.get === 'function') {
+            try {
+                const { data: repoData } = await octokit.rest.repos.get({ owner: rawOwner, repo: rawRepo });
+                if (repoData?.owner?.login && repoData?.name) {
+                    if (repoData.owner.login !== rawOwner || repoData.name !== rawRepo) {
+                        warnings.push(`repository ${rawOwner}/${rawRepo} moved to ${repoData.owner.login}/${repoData.name}; using canonical location`);
+                        owner = repoData.owner.login;
+                        repo = repoData.name;
+                    }
+                }
+            }
+            catch (err) {
+                const status = err?.status;
+                if (status === 404) {
+                    throw new IngestError(`repository ${rawOwner}/${rawRepo} was not found (deleted or transferred without redirect)`, { cause: err });
+                }
+                throw new IngestError(`failed to resolve repository ${rawOwner}/${rawRepo}: ${describeError(err)}`, { cause: err });
+            }
+        }
         // GitHub's list endpoint cannot filter by merged_at, so narrow the crawl
         // by ordering: sort by updated_at descending and stop paging once a whole
         // page was last updated before the window. That is safe because merging
@@ -103826,30 +104032,78 @@ async function findMergedPullRequests(octokit, repos, sinceIso) {
         // window cannot appear on a page where every updated_at predates it. The
         // exact merged_at >= since filter below still decides inclusion.
         const results = [];
-        try {
-            for (let page = 1;; page++) {
-                const { data } = await octokit.rest.pulls.list({
-                    owner,
-                    repo,
-                    state: 'closed',
-                    sort: 'updated',
-                    direction: 'desc',
-                    per_page: 100,
-                    page,
-                });
-                results.push(...data);
-                if (data.length < 100)
-                    break;
-                const pagePredatesWindow = data.every((pr) => {
-                    const updatedMs = Date.parse(pr.updated_at);
-                    return !Number.isNaN(updatedMs) && updatedMs < sinceMs;
-                });
-                if (pagePredatesWindow)
-                    break;
+        if (typeof octokit.graphql === 'function') {
+            const query = `
+        query($q: String!, $cursor: String) {
+          search(query: $q, type: ISSUE, first: 100, after: $cursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              ... on PullRequest {
+                number
+                title
+                body
+                mergedAt
+                updatedAt
+                author { login }
+              }
+            }
+          }
+        }
+      `;
+            try {
+                let cursor = null;
+                for (;;) {
+                    const res = await octokit.graphql(query, {
+                        q: `repo:${owner}/${repo} is:pr is:merged merged:>=${sinceIso}`,
+                        cursor,
+                    });
+                    for (const node of res.search.nodes) {
+                        if (!node || typeof node.number !== 'number')
+                            continue;
+                        results.push({
+                            number: node.number,
+                            title: node.title,
+                            body: node.body ?? null,
+                            merged_at: node.mergedAt,
+                            updated_at: node.updatedAt,
+                            user: node.author ? { login: node.author.login } : null,
+                        });
+                    }
+                    if (!res.search.pageInfo.hasNextPage || !res.search.pageInfo.endCursor)
+                        break;
+                    cursor = res.search.pageInfo.endCursor;
+                }
+            }
+            catch (err) {
+                throw new IngestError(`failed to search merged PRs via GraphQL for ${owner}/${repo}: ${describeError(err)}`, { cause: err });
             }
         }
-        catch (err) {
-            throw new IngestError(`failed to list closed PRs for ${owner}/${repo}: ${describeError(err)}`, { cause: err });
+        else {
+            try {
+                for (let page = 1;; page++) {
+                    const { data } = await octokit.rest.pulls.list({
+                        owner,
+                        repo,
+                        state: 'closed',
+                        sort: 'updated',
+                        direction: 'desc',
+                        per_page: 100,
+                        page,
+                    });
+                    results.push(...data);
+                    if (data.length < 100)
+                        break;
+                    const pagePredatesWindow = data.every((pr) => {
+                        const updatedMs = Date.parse(pr.updated_at);
+                        return !Number.isNaN(updatedMs) && updatedMs < sinceMs;
+                    });
+                    if (pagePredatesWindow)
+                        break;
+                }
+            }
+            catch (err) {
+                throw new IngestError(`failed to list closed PRs for ${owner}/${repo}: ${describeError(err)}`, { cause: err });
+            }
         }
         for (const pr of results) {
             if (pr.merged_at === null)
@@ -103910,7 +104164,17 @@ async function findMergedPullRequests(octokit, repos, sinceIso) {
 async function ingestCycle(octokit, repos, sinceIso) {
     const { prs, warnings } = await findMergedPullRequests(octokit, repos, sinceIso);
     const contributions = [];
+    const revertedPrs = [];
     for (const pr of prs) {
+        if (isRevertPullRequest(pr)) {
+            revertedPrs.push({
+                owner: pr.owner,
+                repo: pr.repo,
+                number: pr.number,
+                author: pr.author,
+                title: pr.title,
+            });
+        }
         const refs = extractClosingIssueRefs(pr.body);
         for (const issueNumber of refs) {
             contributions.push({
@@ -103923,7 +104187,7 @@ async function ingestCycle(octokit, repos, sinceIso) {
             });
         }
     }
-    return { contributions, mergedPrCount: prs.length, warnings };
+    return { contributions, mergedPrCount: prs.length, revertedPrs, warnings };
 }
 
 ;// CONCATENATED MODULE: ./src/counts.ts
@@ -104108,6 +104372,10 @@ function hashSortedPair(a, b) {
  * entries may be in any order; the tree pins the order itself, so the root is
  * reproducible from the manifest alone.
  *
+ * Cost is O(n log n) with O(1) work per comparison: public keys are decoded
+ * exactly once, before the sort, never inside the comparator (a comparator
+ * that decodes re-verifies strkey checksums O(n log n) times).
+ *
  * Duplicate payout addresses are rejected: two leaves for one address would
  * make the address's leaf ambiguous (a claim could pick either amount), and the
  * contract credits a pull-payment balance per proof, not per address.
@@ -104117,10 +104385,12 @@ function merkle_buildMerkleRoot(entries) {
         throw new merkle_MerkleError('cannot build a Merkle tree from zero leaves');
     }
     const sorted = entries
-        .map((entry) => ({
-        entry,
-        key: Buffer.from(strkey/* StrKey */.L8.decodeEd25519PublicKey(entry.stellar)),
-    }))
+        .map((entry) => {
+        if (!strkey/* StrKey */.L8.isValidEd25519PublicKey(entry.stellar)) {
+            throw new merkle_MerkleError(`invalid stellar public key: '${entry.stellar}'`);
+        }
+        return { entry, key: Buffer.from(strkey/* StrKey */.L8.decodeEd25519PublicKey(entry.stellar)) };
+    })
         .sort((a, b) => Buffer.compare(a.key, b.key));
     for (let i = 1; i < sorted.length; i += 1) {
         if (sorted[i].key.equals(sorted[i - 1].key)) {
@@ -104128,19 +104398,29 @@ function merkle_buildMerkleRoot(entries) {
                 `each contributor must have a unique payout address`);
         }
     }
-    let level = sorted.map(({ entry }) => leafHash(entry.stellar, entry.amount));
+    let hashCount = 0;
+    let level = sorted.map(({ entry }) => {
+        hashCount += 1;
+        return leafHash(entry.stellar, entry.amount);
+    });
     const levels = [level];
     while (level.length > 1) {
         const next = [];
         for (let i = 0; i < level.length; i += 2) {
             const left = level[i];
             const right = level[i + 1];
-            next.push(right === undefined ? left : hashSortedPair(left, right));
+            if (right === undefined) {
+                next.push(left); // odd node promoted — no hash
+            }
+            else {
+                hashCount += 1;
+                next.push(hashSortedPair(left, right));
+            }
         }
         level = next;
         levels.push(level);
     }
-    return { root: level[0], leaves: levels[0], levels };
+    return { root: level[0], leaves: levels[0], levels, hashCount };
 }
 /**
  * Extracts the bottom-up sorted-pair Merkle proof (sibling hashes) for a
@@ -104688,12 +104968,12 @@ function writeManifestFile(opts) {
 var rpc_server = __nccwpck_require__(9812);
 // EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/base/contract.js
 var contract = __nccwpck_require__(453);
+// EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/xdr/generated/transaction-envelope.js
+var transaction_envelope = __nccwpck_require__(9675);
 // EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/base/numbers/index.js
 var numbers = __nccwpck_require__(8370);
 // EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/base/transaction_builder.js + 9 modules
 var transaction_builder = __nccwpck_require__(1738);
-// EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/base/scval.js + 1 modules
-var scval = __nccwpck_require__(6519);
 // EXTERNAL MODULE: ./node_modules/@stellar/stellar-sdk/lib/esm/rpc/api.js
 var api = __nccwpck_require__(2361);
 ;// CONCATENATED MODULE: ./src/relay.ts
@@ -104731,6 +105011,13 @@ class RelayError extends Error {
         this.name = 'RelayError';
     }
 }
+/**
+ * Default ceiling on the total stroops one relay may pay: 1 XLM. A fee spike
+ * (a Soroban resource-fee estimate that suddenly balloons) must never be able
+ * to drain the oracle account — anything above this is refused before a
+ * signature is produced, unless the operator raises `max_fee` explicitly.
+ */
+const DEFAULT_MAX_FEE = 10000000n;
 /**
  * Resolves the Soroban RPC endpoint. An explicit `rpc_url` input always wins
  * over the per-network registry default.
@@ -104782,6 +105069,52 @@ function scvU64(value) {
         throw new RelayError(`invalid u64 value: ${value}`);
     }
     return sc_val/* ScVal */.wq.scvU64(asBigInt);
+}
+/**
+ * Pins the ScVal bytes that will reach the contract against the Merkle root
+ * buffer.
+ *
+ * The transaction is serialized, re-parsed from XDR (the exact bytes that get
+ * signed and submitted), and walked to the `post_cycle_root` invocation; its
+ * `root` argument must be ScVal Bytes whose value is byte-for-byte the buffer
+ * this run computed. Anything else — an SDK encoding change, an argument
+ * reorder, a wrong buffer handed to `vault.call` — throws {@link RelayError}
+ * before a signature is ever produced. This is the assertion that "we relayed
+ * the root we computed" holds at the byte level, not just by construction.
+ */
+function assertRootArgPinned(tx, root) {
+    if (root.length !== 32) {
+        throw new RelayError(`merkle root must be exactly 32 bytes, got ${root.length}`);
+    }
+    const envelope = transaction_envelope/* TransactionEnvelope */.BB.fromXdr(tx.toEnvelope().toXdr());
+    if (envelope.type !== 'envelopeTypeTx') {
+        throw new RelayError(`expected a v1 transaction envelope, got '${envelope.type}'`);
+    }
+    const operations = envelope.value.tx.operations;
+    if (operations.length !== 1) {
+        throw new RelayError(`expected exactly one operation, got ${operations.length}`);
+    }
+    const body = operations[0].body;
+    if (body.type !== 'invokeHostFunction') {
+        throw new RelayError(`expected an invokeHostFunction operation, got '${body.type}'`);
+    }
+    const hostFunction = body.invokeHostFunctionOp.hostFunction;
+    if (hostFunction.type !== 'hostFunctionTypeInvokeContract') {
+        throw new RelayError(`expected a contract invocation, got '${hostFunction.type}'`);
+    }
+    const args = hostFunction.invokeContract.args;
+    const rootArg = args[1];
+    if (rootArg === undefined) {
+        throw new RelayError(`post_cycle_root invocation carries ${args.length} argument(s); the root argument is missing`);
+    }
+    if (rootArg.type !== 'scvBytes') {
+        throw new RelayError(`post_cycle_root root argument must be ScVal Bytes, got '${rootArg.type}'`);
+    }
+    const pinned = Buffer.from(rootArg.bytes.value);
+    if (pinned.length !== 32 || !pinned.equals(root)) {
+        throw new RelayError(`post_cycle_root root argument (${pinned.length} bytes, ${pinned.toString('hex')}) does not ` +
+            `match the Merkle root buffer (${root.length} bytes, ${root.toString('hex')}); refusing to sign`);
+    }
 }
 /**
  * Parses `get_cycle_info`'s return value. Returns `null` when the contract
@@ -104974,15 +105307,24 @@ function assertTransactionSource(tx, expectedSource) {
  * public key is asserted to match the registry's `oracleAccount` — relaying
  * from the wrong identity means either the wrong secret was configured or the
  * registry is stale, and either way the on-chain post would be signed by an
- * unauthorized account. An optional `feeBumpKeypair` (FEE_BUMP_SECRET_KEY)
- * wraps the transaction in a fee bump when the relay account's own balance is
- * a concern. Fails loudly unless the transaction lands with status SUCCESS —
- * polling, not fire-and-forget.
+ * unauthorized account. The root ScVal in the built transaction is pinned
+ * byte-for-byte against the Merkle root buffer ({@link assertRootArgPinned})
+ * before signing, and the total fee the transaction will cost is capped at
+ * `maxFee` (default {@link DEFAULT_MAX_FEE}) so a fee spike cannot drain the
+ * oracle — or the fee-bump account — beyond what the operator allowed. An
+ * optional `feeBumpKeypair` (FEE_BUMP_SECRET_KEY) wraps the transaction in a
+ * fee bump when the relay account's own balance is a concern. Fails loudly
+ * unless the transaction lands with status SUCCESS — polling, not
+ * fire-and-forget.
  */
 async function relayCycleRoot(opts) {
     const { server, vault, keypair, expectedOracleAccount, networkPassphrase, cycleId, root, totalAmount, } = opts;
     if (root.length !== 32) {
         throw new RelayError(`merkle root must be exactly 32 bytes, got ${root.length}`);
+    }
+    const maxFee = opts.maxFee ?? DEFAULT_MAX_FEE;
+    if (maxFee <= 0n) {
+        throw new RelayError(`max_fee must be a positive number of stroops, got ${maxFee}`);
     }
     // Oracle self-verification — before any RPC call. A mismatch means the
     // configured ORACLE_SECRET_KEY does not belong to the registered oracle
@@ -105001,7 +105343,10 @@ async function relayCycleRoot(opts) {
         throw new RelayError(`cannot load relay account ${keypair.publicKey()} from Soroban RPC (is it funded?): ${describeRelayError(err)}`, { cause: err });
     }
     const tx = new transaction_builder/* TransactionBuilder */.Qc(account, { fee: transaction_builder/* BASE_FEE */.hJ, networkPassphrase })
-        .addOperation(vault.call('post_cycle_root', scvU64(cycleId), (0,scval/* nativeToScVal */.o5)(root), scvI128(totalAmount)))
+        .addOperation(vault.call('post_cycle_root', scvU64(cycleId), 
+    // Explicit Bytes(32) — the same value assertRootArgPinned() re-reads
+    // from the signed envelope below.
+    sc_val/* ScVal */.wq.scvBytes(root), scvI128(totalAmount)))
         .setTimeout(transaction_builder/* TimeoutInfinite */.KU)
         .build();
     assertTransactionSource(tx, actualOracle);
@@ -105016,13 +105361,31 @@ async function relayCycleRoot(opts) {
     if (footprintSummary !== null) {
         info(`post_cycle_root simulation footprint: ${footprintSummary}`);
     }
+    // Fee cap — checked before anything is signed. prepareTransaction folds the
+    // simulated resource fee into the transaction's total fee, so a fee spike
+    // shows up here; without the cap it would be paid silently by the oracle.
+    const preparedFee = BigInt(prepared.fee);
+    if (preparedFee > maxFee) {
+        throw new RelayError(`post_cycle_root would cost ${preparedFee} stroops, above the configured maximum of ` +
+            `${maxFee} stroops; refusing to relay (raise the max_fee input to allow a higher fee)`);
+    }
     assertTransactionSource(prepared, actualOracle);
+    // Pin the ScVal bytes against the root buffer on the exact envelope that is
+    // about to be signed — not on the arguments we believe we passed.
+    assertRootArgPinned(prepared, root);
     prepared.sign(keypair);
     const feeBump = opts.feeBumpKeypair;
-    const toSubmit = feeBump === undefined
-        ? prepared
-        : transaction_builder/* TransactionBuilder */.Qc.buildFeeBumpTransaction(feeBump, transaction_builder/* BASE_FEE */.hJ, prepared, networkPassphrase);
+    let toSubmit = prepared;
     if (feeBump !== undefined) {
+        // Wrap with the SDK's fee-bump builder so the outer envelope carries a
+        // proper fee-bump envelope (fee source + outer fee), charged to the
+        // fee-bump account rather than the oracle.
+        toSubmit = transaction_builder/* TransactionBuilder */.Qc.buildFeeBumpTransaction(feeBump, String(transaction_builder/* BASE_FEE */.hJ), prepared, networkPassphrase);
+        const bumpFee = BigInt(toSubmit.fee);
+        if (bumpFee > maxFee) {
+            throw new RelayError(`fee-bump transaction would cost ${bumpFee} stroops, above the configured maximum of ` +
+                `${maxFee} stroops; refusing to relay (raise the max_fee input to allow a higher fee)`);
+        }
         toSubmit.sign(feeBump);
     }
     let sent;
@@ -105597,6 +105960,7 @@ async function main() {
     const cycleIdInput = getInput('cycle_id');
     const sinceInput = getInput('since');
     const malwareScan = getInput('malware_scan').trim() !== 'false';
+    const maxFee = parseStroops(getInput('max_fee').trim() || DEFAULT_MAX_FEE.toString(), 'max_fee');
     const excludeAuthorsInput = getInput('exclude_authors');
     const excludedAuthors = excludeAuthorsInput
         .split(',')
@@ -105713,10 +106077,20 @@ async function main() {
     }
     // --- ingestion + issue counts ---
     const octokit = getOctokit(githubToken);
-    const { contributions, mergedPrCount, warnings } = await ingestCycle(octokit, registry.repos, sinceIso);
+    const { contributions, mergedPrCount, revertedPrs, warnings } = await ingestCycle(octokit, registry.repos, sinceIso);
     for (const warning of warnings)
         core_warning(warning);
     info(`ingested ${mergedPrCount} merged PR(s) in window; ${contributions.length} (PR, issue) contribution(s) with closing references`);
+    if (revertedPrs.length > 0) {
+        // Counts are never reduced by a revert — the policy is documented in
+        // docs/how-it-works.md and src/counts.ts. Surface every revert loudly so
+        // the decision to leave the count in place is visible in the run log.
+        core_warning(`revert PR(s) merged in this window — per policy a revert never un-counts the issues it undoes; ` +
+            `counts below are unchanged (see docs/how-it-works.md):`);
+        for (const pr of revertedPrs) {
+            core_warning(`  - ${pr.owner}/${pr.repo}#${pr.number} by ${pr.author} ("${pr.title}")`);
+        }
+    }
     const { countsByGithub, unregistered, excluded } = countIssuesByContributor(contributions, registry, { excludedAuthors });
     if (excluded.length > 0) {
         info(`excluded PR authors (via exclude_authors): ${excluded
@@ -105779,6 +106153,7 @@ async function main() {
         root: merkle.root,
         totalAmount,
         feeBumpKeypair,
+        maxFee,
     });
     info(`relayed merkle root on-chain: tx=${relayResult.hash} status=${relayResult.status} ledger=${relayResult.ledger}`);
     const summary = summary_summary
@@ -105801,7 +106176,23 @@ async function main() {
         ])
             .addRaw('Add them to the registry before the next cycle to be paid.');
     }
+    const uniqueWarnings = deduplicateWarnings(warnings);
+    if (uniqueWarnings.length > 0) {
+        summary.addHeading('Ingestion warnings').addList(uniqueWarnings);
+    }
     await summary.write();
+}
+/** Deduplicates ingestion warning strings while preserving first-seen order. */
+function deduplicateWarnings(warnings) {
+    const seen = new Set();
+    const unique = [];
+    for (const warning of warnings) {
+        if (!seen.has(warning)) {
+            seen.add(warning);
+            unique.push(warning);
+        }
+    }
+    return unique;
 }
 async function run() {
     try {
@@ -105815,3 +106206,5 @@ async function run() {
 }
 void run();
 
+var __webpack_exports__deduplicateWarnings = __webpack_exports__.G;
+export { __webpack_exports__deduplicateWarnings as deduplicateWarnings };
